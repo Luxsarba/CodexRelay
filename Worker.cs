@@ -212,7 +212,7 @@ public sealed class Worker : BackgroundService
             if (_projectPrompts.ContainsKey(address.ChatId)) await HandleProjectName(address, input, ct);
             else await HandleNewDraftText(address, input, ct);
         }
-        else await StartTask(address, input, ct);
+        else if (!await TryHandleFileRequest(address, input, ct)) await StartTask(address, input, ct);
     }
 
     private async Task ReceiveDocument(TopicAddress address, TopicBinding binding, Document document,
@@ -1980,14 +1980,18 @@ public sealed class Worker : BackgroundService
         if (details.Count > 0)
             markup += "\n\n<blockquote expandable><b>Детали выполнения</b>\n" +
                 H(string.Join("\n", details)) + "</blockquote>";
-        if (markup.Length <= 3900) await SendUi(run.Address, markup, ct);
+        var fileMenu = _store.State.LastTurnFiles.TryGetValue(run.Address.Key, out var recentFiles) &&
+            recentFiles.Any(File.Exists)
+            ? new InlineKeyboardMarkup(new[] { InlineKeyboardButton.WithCallbackData("Получить файлы", "t:files") })
+            : null;
+        if (markup.Length <= 3900) await SendUi(run.Address, markup, ct, fileMenu);
         else
         {
             var document = title + "\n\n" + answer +
                 (details.Count == 0 ? "" : "\n\n" + string.Join("\n", details));
             await using var stream = new MemoryStream(Encoding.UTF8.GetBytes(document));
             await _bot.SendDocument(run.Address.ChatId, InputFile.FromStream(stream, "answer.txt"),
-                caption: title, messageThreadId: run.Address.TopicId, cancellationToken: ct);
+                caption: title, messageThreadId: run.Address.TopicId, replyMarkup: fileMenu, cancellationToken: ct);
         }
     }
 
@@ -2047,6 +2051,7 @@ public sealed class Worker : BackgroundService
             .Where(path => path != null && File.Exists(path))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(50).Cast<string>().ToList();
+        if (files.Count == 0) return;
         _store.State.LastTurnFiles[run.Address.Key] = files;
         await _store.SaveAsync();
     }
@@ -2060,8 +2065,8 @@ public sealed class Worker : BackgroundService
         }
         if (!_store.State.LastTurnFiles.TryGetValue(address.Key, out var files) || files.Count == 0)
         {
-            await SendUi(address, "<b>Файлы последней задачи</b>\n\n" +
-                "В изменениях и последнем ответе файлов нет. Укажите путь вручную: " +
+            await SendUi(address, "<b>Недавние файлы</b>\n\n" +
+                "Сохранённых файлов пока нет. Укажите путь вручную: " +
                 "<code>/file путь/к/файлу</code>", ct);
             return;
         }
@@ -2084,11 +2089,61 @@ public sealed class Worker : BackgroundService
             InlineKeyboardButton.WithCallbackData(
                 Clip(Path.GetFileName(entry.Path), 35), "d:" + token + ":" + entry.Index)
         }).ToArray();
-        await SendUi(address, "<b>Файлы последней задачи</b>\n\n" +
+        await SendUi(address, "<b>Недавние файлы</b>\n\n" +
             string.Join("\n", lines) +
             (files.Count > visible.Length ? "\n\nЕщё файлы: <code>/file путь</code>" : "") +
             "\n\nНажмите на имя файла или отправьте <code>/file путь</code>.",
             ct, new InlineKeyboardMarkup(buttons));
+    }
+
+    private static readonly Regex FileRequest = new(
+        @"^(?:пришли|отправь|скинь|перешли|выдай|дай)(?:[ ,]+(?:мне|пожалуйста|в телеграм|в телегу))*[ ,]+(?<target>[^\r\n]+)$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromSeconds(1));
+
+    private async Task<bool> TryHandleFileRequest(TopicAddress address, string input, CancellationToken ct)
+    {
+        if (!_store.State.Topics.TryGetValue(address.Key, out var binding)) return false;
+        var match = FileRequest.Match(input);
+        if (!match.Success) return false;
+        var target = match.Groups["target"].Value.TrimEnd('.', '!', '?').Trim().Trim('"', '\'', '`');
+        var kind = target.ToLowerInvariant();
+        var generic = kind is "файл" or "файлы" or "документ" or "документы" or "этот файл" or "этот документ";
+        var extension = kind switch
+        {
+            "docx" or ".docx" or "док" or "ворд" or "файл docx" or "документ docx" => ".docx",
+            "pdf" or ".pdf" or "файл pdf" => ".pdf",
+            _ => null
+        };
+        if (kind is "файлы" or "документы")
+        {
+            await ShowFiles(address, ct);
+            return true;
+        }
+
+        var matches = _store.State.LastTurnFiles.GetValueOrDefault(address.Key, new List<string>())
+            .Where(path => ResolveRequestedFile(binding, path) != null && File.Exists(path))
+            .Where(path => generic || (extension != null
+                ? Path.GetExtension(path).Equals(extension, StringComparison.OrdinalIgnoreCase)
+                : Path.GetFileName(path).Equals(target, StringComparison.OrdinalIgnoreCase)))
+            .Take(2).ToArray();
+        if (matches.Length == 1)
+        {
+            await SendRequestedFile(address, matches[0], ct);
+            return true;
+        }
+        if (!generic && extension == null && matches.Length == 0)
+        {
+            if (ResolveRequestedFile(binding, target) is not { } direct || !File.Exists(direct)) return false;
+            await SendRequestedFile(address, target, ct);
+            return true;
+        }
+        if (matches.Length == 0 && extension != null)
+        {
+            await Send(address, $"Среди недавних файлов нет {extension}. Укажите путь через /file.", ct);
+            return true;
+        }
+        await ShowFiles(address, ct);
+        return true;
     }
 
     private async Task SendRequestedFile(TopicAddress address, string requested, CancellationToken ct)
@@ -2100,7 +2155,7 @@ public sealed class Worker : BackgroundService
         }
         if (string.IsNullOrWhiteSpace(requested))
         {
-            await Send(address, "Формат: /file <путь>. Путь может быть относительным рабочему каталогу.", ct);
+            await ShowFiles(address, ct);
             return;
         }
         var path = ResolveRequestedFile(binding, requested);
